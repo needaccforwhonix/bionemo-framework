@@ -1,5 +1,5 @@
-FROM nvcr.io/nvidia/pytorch:25.08-py3
+FROM nvcr.io/nvidia/pytorch:26.02-py3
 WORKDIR /workspace/bionemo
 COPY . .
 RUN --mount=type=cache,target=/root/.cache/pip \
-    PIP_CONSTRAINT= pip install -e .
+    PIP_CONSTRAINT= pip install -r requirements.txt

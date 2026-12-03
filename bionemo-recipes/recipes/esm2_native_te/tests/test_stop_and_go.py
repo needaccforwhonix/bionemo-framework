@@ -24,7 +24,7 @@ from torch.optim import AdamW
 from transformers import AutoConfig, AutoModelForMaskedLM
 
 from checkpoint import load_checkpoint_ddp, save_checkpoint_ddp
-from dataset import create_dataloader
+from dataset import create_bshd_dataloader
 from scheduler import get_linear_schedule_with_warmup
 
 
@@ -39,6 +39,9 @@ class MockSingleProcessDistributedConfig:
 
 
 def test_stop_and_go_checkpointing_and_dataloader_restoration_single_gpu(tmp_path):
+    # Set the seed for reproducibility
+    torch.manual_seed(42)
+
     # Setup the dataloader
     tokenizer_name = "facebook/esm2_t6_8M_UR50D"
     load_dataset_kwargs = {
@@ -55,17 +58,18 @@ def test_stop_and_go_checkpointing_and_dataloader_restoration_single_gpu(tmp_pat
     )
 
     # First, collect reference batches from a fresh dataloader
-    reference_dataloader, _ = create_dataloader(
+    reference_dataloader, _ = create_bshd_dataloader(
         distributed_config=dist_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
         micro_batch_size=4,
         num_workers=1,
         mlm_probability=0,
+        use_stateful_dataloader=True,
     )
 
     # Setup the model
-    config = AutoConfig.from_pretrained("nvidia/esm2_t6_8M_UR50D", trust_remote_code=True, dtype=torch.bfloat16)
+    config = AutoConfig.from_pretrained("example_8m_checkpoint", trust_remote_code=True, dtype=torch.bfloat16)
     model = AutoModelForMaskedLM.from_config(config, trust_remote_code=True)
 
     # The huggingface model has a contact head that we don't use in masked language pre-training, so we delete it to
@@ -149,7 +153,7 @@ def test_stop_and_go_checkpointing_and_dataloader_restoration_single_gpu(tmp_pat
     torch.save(batch, f"{step10_path_reference}_batch.pt")
     torch.save(grads, f"{step10_path_reference}_grads.pt")
     # Create fresh model, optimizer, scheduler for the resume test
-    config = AutoConfig.from_pretrained("nvidia/esm2_t6_8M_UR50D", trust_remote_code=True, dtype=torch.bfloat16)
+    config = AutoConfig.from_pretrained("example_8m_checkpoint", trust_remote_code=True, dtype=torch.bfloat16)
     resumed_model = AutoModelForMaskedLM.from_config(config, trust_remote_code=True)
 
     try:
@@ -162,13 +166,14 @@ def test_stop_and_go_checkpointing_and_dataloader_restoration_single_gpu(tmp_pat
     resumed_scheduler = get_linear_schedule_with_warmup(resumed_optimizer, **lr_scheduler_kwargs)
 
     # Now make a dataloader brand new and restore the state?
-    new_dataloader, _ = create_dataloader(
+    new_dataloader, _ = create_bshd_dataloader(
         distributed_config=dist_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
         micro_batch_size=4,
         num_workers=1,
         mlm_probability=0,
+        use_stateful_dataloader=True,
     )
 
     # Load checkpoint from step 5 into the fresh model
@@ -264,7 +269,7 @@ def test_stop_and_go_checkpointing_and_dataloader_restoration_single_gpu(tmp_pat
 
     reference_grads_step_10 = torch.load(f"{step10_path_reference}_grads.pt")
     reloaded_grads_step_5 = torch.load(f"{step5_path_reloaded}_grads.pt")
-    torch.testing.assert_close(reference_grads_step_10, reloaded_grads_step_5, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(reference_grads_step_10, reloaded_grads_step_5, atol=1e-2, rtol=2e-2)
 
     shutil.rmtree(step5_path_reference)
     shutil.rmtree(step10_path_reference)

@@ -30,12 +30,36 @@ logger = logging.getLogger(__name__)
 
 
 SOURCE_TO_DESTINATION_MAP: dict[str, list[str]] = {
-    "bionemo-recipes/models/esm2/src/esm/modeling_esm_te.py": [
+    "bionemo-recipes/models/esm2/modeling_esm_te.py": [
         "bionemo-recipes/recipes/esm2_native_te/example_8m_checkpoint/esm_nv.py",
+        "bionemo-recipes/recipes/esm2_peft_te/example_8m_checkpoint/esm_nv.py",
         "bionemo-recipes/recipes/esm2_accelerate_te/example_8m_checkpoint/esm_nv.py",
     ],
-    "bionemo-recipes/models/esm2/src/esm/collator.py": [
+    "bionemo-recipes/models/esm2/collator.py": [
+        "bionemo-recipes/models/llama3/collator.py",
+        "bionemo-recipes/models/mixtral/collator.py",
         "bionemo-recipes/recipes/esm2_native_te/collator.py",
+        "bionemo-recipes/recipes/llama3_native_te/collator.py",
+        "bionemo-recipes/recipes/esm2_peft_te/collator.py",
+    ],
+    "bionemo-recipes/models/esm2/state.py": [
+        "bionemo-recipes/models/amplify/src/amplify/state.py",
+        "bionemo-recipes/models/llama3/state.py",
+        "bionemo-recipes/models/mixtral/state.py",
+    ],
+    "bionemo-recipes/models/llama3/modeling_llama_te.py": [
+        "bionemo-recipes/recipes/llama3_native_te/modeling_llama_te.py",
+    ],
+    "bionemo-recipes/models/llama3/nucleotide_fast_tokenizer": [
+        "bionemo-recipes/recipes/llama3_native_te/tokenizers/nucleotide_fast_tokenizer",
+    ],
+    "bionemo-recipes/recipes/esm2_native_te/fp8_debugging.py": [
+        "bionemo-recipes/recipes/llama3_native_te/fp8_debugging.py",
+    ],
+    # Common test library - synced between models
+    "bionemo-recipes/models/esm2/tests/common": [
+        "bionemo-recipes/models/llama3/tests/common",
+        "bionemo-recipes/models/mixtral/tests/common",
     ],
 }
 
@@ -58,30 +82,47 @@ def main():
         return
 
     for source, destinations in SOURCE_TO_DESTINATION_MAP.items():
-        if not Path(source).exists():
+        source_path = Path(source)
+        if not source_path.exists():
             raise ValueError(
                 f"Source file {source} does not exist -- if this file was removed, please update the "
                 f"source-to-destination map in {Path(__file__).relative_to(Path.cwd())}"
             )
 
         for destination in destinations:
-            if not Path(destination).exists():
+            destination_path = Path(destination)
+            if not destination_path.exists():
                 raise ValueError(
                     f"Destination file {destination} does not exist -- if this file was removed, please update the "
                     f"source-to-destination map in {Path(__file__).relative_to(Path.cwd())}"
                 )
 
             if args.fix:
-                shutil.copy(source, destination)
+                if source_path.is_dir():
+                    shutil.copytree(source, destination, dirs_exist_ok=True)
+                else:
+                    shutil.copy(source, destination)
                 logger.info(f"Copied {source} to {destination}")
 
             else:
-                with open(source, "rb") as f1, open(destination, "rb") as f2:
-                    if f1.read() != f2.read():
-                        raise ValueError(
-                            f"Files {source} and {destination} do not match. Run "
-                            f"{Path(__file__).relative_to(Path.cwd())} --fix to fix."
-                        )
+                if source_path.is_dir():
+                    for file in source_path.glob("*"):
+                        # Skip directories when checking - they're copied recursively with copytree
+                        if file.is_dir():
+                            continue
+                        with open(file, "rb") as f1, open(destination_path / file.name, "rb") as f2:
+                            if f1.read() != f2.read():
+                                raise ValueError(
+                                    f"Files {file} and {destination_path / file.name} do not match. Run "
+                                    f"{Path(__file__).relative_to(Path.cwd())} --fix to fix."
+                                )
+                else:
+                    with open(source, "rb") as f1, open(destination, "rb") as f2:
+                        if f1.read() != f2.read():
+                            raise ValueError(
+                                f"Files {source} and {destination} do not match. Run "
+                                f"{Path(__file__).relative_to(Path.cwd())} --fix to fix."
+                            )
 
 
 if __name__ == "__main__":

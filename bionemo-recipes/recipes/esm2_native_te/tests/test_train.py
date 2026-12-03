@@ -56,44 +56,6 @@ def test_sanity_convergence_mfsdp(tmp_path, recipe_path):
     assert final_loss < 3.0, f"Final loss {final_loss} is too high"
 
 
-def test_sanity_convergence_mfsdp_meta_device(tmp_path, recipe_path):
-    """Test that the main function can be invoked with the correct arguments."""
-
-    # Run the training script with Hydra configuration overrides
-    with initialize_config_dir(config_dir=str(recipe_path / "hydra_config"), version_base="1.2"):
-        sanity_config = compose(
-            config_name="L0_sanity",
-            overrides=[
-                f"+wandb_init_args.dir={tmp_path}",
-                f"checkpoint.ckpt_dir={tmp_path}",
-                "use_meta_device=true",
-            ],
-        )
-
-    final_loss = main_mfsdp(sanity_config)
-    assert final_loss < 3.0, f"Final loss {final_loss} is too high"
-
-
-@pytest.mark.xfail(reason="Meta-device init seems to be having some issues with convergence (BIONEMO-2719)")
-def test_sanity_convergence_mfsdp_eager_meta_device(tmp_path, recipe_path):
-    """Test that the main function can be invoked with the correct arguments."""
-
-    # Run the training script with Hydra configuration overrides
-    with initialize_config_dir(config_dir=str(recipe_path / "hydra_config"), version_base="1.2"):
-        sanity_config = compose(
-            config_name="L0_sanity",
-            overrides=[
-                f"+wandb_init_args.dir={tmp_path}",
-                f"checkpoint.ckpt_dir={tmp_path}",
-                "model_tag=facebook/esm2_t6_8M_UR50D",
-                "use_meta_device=true",
-            ],
-        )
-
-    final_loss = main_mfsdp(sanity_config)
-    assert final_loss < 3.0, f"Final loss {final_loss} is too high"
-
-
 def test_sanity_convergence_ddp(tmp_path, recipe_path):
     """Test that the main function can be invoked wrapping the model in DDP."""
 
@@ -181,6 +143,46 @@ def test_sanity_ddp_fp8(tmp_path, recipe_path):
 
 
 @requires_fp8
+def test_sanity_ddp_fp8_stats_logging(tmp_path, recipe_path):
+    """Test that FP8 stats logging creates the expected log files."""
+    fp8_log_dir = tmp_path / "fp8_stats_logs"
+
+    with initialize_config_dir(config_dir=str(recipe_path / "hydra_config"), version_base="1.2"):
+        sanity_config = compose(
+            config_name="L0_sanity",
+            overrides=[
+                f"+wandb_init_args.dir={tmp_path}",
+                f"checkpoint.ckpt_dir={tmp_path}",
+                "fp8_config.enabled=true",
+                "fp8_stats_config.enabled=true",
+                f"fp8_stats_config.fp8_log_dir={fp8_log_dir}",
+                "num_train_steps=4",
+            ],
+        )
+
+    main_ddp(sanity_config)
+
+    # Verify the log directory structure was created
+    assert fp8_log_dir.exists(), "FP8 log directory was not created"
+    assert (fp8_log_dir / "rank_0").exists(), "rank_0 directory was not created"
+    assert (fp8_log_dir / "rank_0" / "nvdlfw_inspect_logs").exists(), "nvdlfw_inspect_logs directory was not created"
+    assert (fp8_log_dir / "rank_0" / "nvdlfw_inspect_statistics_logs").exists(), (
+        "nvdlfw_inspect_statistics_logs directory was not created"
+    )
+
+    # Verify the log files exist
+    metadata_log = fp8_log_dir / "rank_0" / "nvdlfw_inspect_logs" / "nvdlfw_inspect_globalrank-0.log"
+    stats_log = fp8_log_dir / "rank_0" / "nvdlfw_inspect_statistics_logs" / "nvdlfw_inspect_globalrank-0.log"
+
+    assert metadata_log.exists(), "Metadata log file was not created"
+    assert stats_log.exists(), "Statistics log file was not created"
+
+    # Verify files are non-empty
+    assert metadata_log.stat().st_size > 0, "Metadata log file is empty"
+    assert stats_log.stat().st_size > 0, "Statistics log file is empty"
+
+
+@requires_fp8
 def test_sanity_convergence_fsdp2_fp8(tmp_path, recipe_path):
     """For FSDP2, we check that the script can run successfully with FP8 and check convergence."""
     with initialize_config_dir(config_dir=str(recipe_path / "hydra_config"), version_base="1.2"):
@@ -198,7 +200,33 @@ def test_sanity_convergence_fsdp2_fp8(tmp_path, recipe_path):
 
 
 @requires_fp8
-@pytest.mark.xfail(reason="MFSDP doesn't seem to support fp8_model_init (BIONEMO-3012)")
+def test_sanity_fsdp2_fp8_stats_logging(tmp_path, recipe_path):
+    """Test that FP8 stats logging works with FSDP2."""
+    fp8_log_dir = tmp_path / "fp8_stats_logs"
+
+    with initialize_config_dir(config_dir=str(recipe_path / "hydra_config"), version_base="1.2"):
+        sanity_config = compose(
+            config_name="L0_sanity",
+            overrides=[
+                f"+wandb_init_args.dir={tmp_path}",
+                f"checkpoint.ckpt_dir={tmp_path}",
+                "fp8_config.enabled=true",
+                "fp8_stats_config.enabled=true",
+                f"fp8_stats_config.fp8_log_dir={fp8_log_dir}",
+                "num_train_steps=4",
+            ],
+        )
+
+    main_fsdp2(sanity_config)
+
+    # Verify log structure (same assertions as above)
+    assert fp8_log_dir.exists()
+    assert (fp8_log_dir / "rank_0" / "nvdlfw_inspect_logs" / "nvdlfw_inspect_globalrank-0.log").exists()
+    assert (fp8_log_dir / "rank_0" / "nvdlfw_inspect_statistics_logs" / "nvdlfw_inspect_globalrank-0.log").exists()
+
+
+@requires_fp8
+@pytest.mark.xfail(reason="MFSDP doesn't seem to support quantized_model_init (BIONEMO-3012)")
 def test_sanity_mfsdp_fp8_and_model_init(tmp_path, recipe_path):
     # For MFSDP, we only check that the script can run successfully with FP8, not convergence.
     with initialize_config_dir(config_dir=str(recipe_path / "hydra_config"), version_base="1.2"):
@@ -207,7 +235,7 @@ def test_sanity_mfsdp_fp8_and_model_init(tmp_path, recipe_path):
             overrides=[
                 f"+wandb_init_args.dir={tmp_path}",
                 "fp8_config.enabled=true",
-                "fp8_config.fp8_model_init_kwargs.enabled=true",
+                "fp8_config.quantized_model_init_kwargs.enabled=true",
                 f"checkpoint.ckpt_dir={tmp_path}",
                 "num_train_steps=4",
             ],
@@ -226,7 +254,7 @@ def test_sanity_ddp_fp8_and_model_init(tmp_path, recipe_path):
                 f"+wandb_init_args.dir={tmp_path}",
                 f"checkpoint.ckpt_dir={tmp_path}",
                 "fp8_config.enabled=true",
-                "fp8_config.fp8_model_init_kwargs.enabled=true",
+                "fp8_config.quantized_model_init_kwargs.enabled=true",
                 "num_train_steps=4",
             ],
         )
@@ -243,7 +271,7 @@ def test_sanity_convergence_fsdp2_fp8_and_model_init(tmp_path, recipe_path):
             overrides=[
                 f"+wandb_init_args.dir={tmp_path}",
                 "fp8_config.enabled=true",
-                "fp8_config.fp8_model_init_kwargs.enabled=true",
+                "fp8_config.quantized_model_init_kwargs.enabled=true",
                 f"checkpoint.ckpt_dir={tmp_path}",
             ],
         )
@@ -265,7 +293,7 @@ def test_sanity_convergence_fsdp2_thd(tmp_path, monkeypatch, recipe_path):
             overrides=[
                 f"+wandb_init_args.dir={tmp_path}",
                 f"checkpoint.ckpt_dir={tmp_path}",
-                "dataset.use_sequence_packing=true",
+                "use_sequence_packing=true",
             ],
         )
 
@@ -287,8 +315,7 @@ def test_sanity_convergence_fsdp2_thd_fp8(tmp_path, monkeypatch, recipe_path):
             overrides=[
                 f"+wandb_init_args.dir={tmp_path}",
                 f"checkpoint.ckpt_dir={tmp_path}",
-                "dataset.use_sequence_packing=true",
-                "dataset.sequence_packing_pad_to_multiple_of=16",
+                "use_sequence_packing=true",
                 "fp8_config.enabled=true",
             ],
         )
@@ -310,7 +337,7 @@ def test_sanity_ddp_thd(tmp_path, monkeypatch, recipe_path):
             overrides=[
                 f"+wandb_init_args.dir={tmp_path}",
                 f"checkpoint.ckpt_dir={tmp_path}",
-                "dataset.use_sequence_packing=true",
+                "use_sequence_packing=true",
                 "num_train_steps=4",
             ],
         )
@@ -331,7 +358,7 @@ def test_sanity_mfsdp_thd(tmp_path, monkeypatch, recipe_path):
             overrides=[
                 f"+wandb_init_args.dir={tmp_path}",
                 f"checkpoint.ckpt_dir={tmp_path}",
-                "dataset.use_sequence_packing=true",
+                "use_sequence_packing=true",
                 "num_train_steps=4",
             ],
         )
@@ -352,10 +379,9 @@ def test_sanity_ddp_thd_fp8(tmp_path, monkeypatch, recipe_path):
             config_name="L0_sanity",
             overrides=[
                 f"+wandb_init_args.dir={tmp_path}",
-                "dataset.use_sequence_packing=true",
+                "use_sequence_packing=true",
                 "num_train_steps=4",
                 "fp8_config.enabled=true",
-                "dataset.sequence_packing_pad_to_multiple_of=16",
                 "checkpoint.resume_from_checkpoint=false",
             ],
         )
@@ -376,27 +402,23 @@ def test_sanity_mfsdp_thd_fp8(tmp_path, monkeypatch, recipe_path):
             config_name="L0_sanity",
             overrides=[
                 f"+wandb_init_args.dir={tmp_path}",
-                "dataset.use_sequence_packing=true",
+                "use_sequence_packing=true",
                 "num_train_steps=4",
                 "fp8_config.enabled=true",
-                "dataset.sequence_packing_pad_to_multiple_of=16",
             ],
         )
 
     main_mfsdp(sanity_config)
 
 
-@pytest.mark.xfail(reason="Meta-device init seems to be having some issues with convergence (BIONEMO-2719)")
-def test_sanity_convergence_fsdp2_meta_device(tmp_path, recipe_path):
-    """Test that the main function can be invoked wrapping the model in FSDP2."""
-
-    # Run the training script with Hydra configuration overrides
+def test_sanity_convergence_fsdp2_no_meta_device(tmp_path, recipe_path):
+    """Meta-device init is now enabled by default, so we test that the script can be invoked without it."""
     with initialize_config_dir(config_dir=str(recipe_path / "hydra_config"), version_base="1.2"):
         sanity_config = compose(
             config_name="L0_sanity",
             overrides=[
                 f"+wandb_init_args.dir={tmp_path}",
-                "use_meta_device=true",
+                "use_meta_device=false",
             ],
         )
 
@@ -404,7 +426,7 @@ def test_sanity_convergence_fsdp2_meta_device(tmp_path, recipe_path):
     assert final_loss < 3.0, f"Final loss {final_loss} is too high"
 
 
-def test_sanity_convergence_mfsdp_eager(tmp_path, recipe_path):
+def test_sanity_convergence_mfsdp_huggingface_model(tmp_path, recipe_path):
     """Test that the main function can be invoked with the correct arguments."""
 
     # Run the training script with Hydra configuration overrides
@@ -421,7 +443,7 @@ def test_sanity_convergence_mfsdp_eager(tmp_path, recipe_path):
     assert final_loss < 3.0, f"Final loss {final_loss} is too high"
 
 
-def test_sanity_convergence_ddp_eager(tmp_path, recipe_path):
+def test_sanity_convergence_ddp_huggingface_model(tmp_path, recipe_path):
     """Test that the main function can be invoked wrapping the model in DDP."""
 
     # Run the training script with Hydra configuration overrides
@@ -440,7 +462,7 @@ def test_sanity_convergence_ddp_eager(tmp_path, recipe_path):
     assert final_loss < 3.0, f"Final loss {final_loss} is too high"
 
 
-def test_sanity_convergence_fsdp2_eager(tmp_path, recipe_path):
+def test_sanity_convergence_fsdp2_huggingface_model(tmp_path, recipe_path):
     """Test that the main function can be invoked wrapping the model in FSDP2."""
 
     # Run the training script with Hydra configuration overrides
@@ -459,22 +481,79 @@ def test_sanity_convergence_fsdp2_eager(tmp_path, recipe_path):
     assert final_loss < 3.0, f"Final loss {final_loss} is too high"
 
 
-@pytest.mark.xfail(reason="Meta-device init seems to be having some issues with convergence (BIONEMO-2719)")
-def test_sanity_convergence_fsdp2_eager_meta_device(tmp_path, recipe_path):
-    """Test that the main function can be invoked wrapping the model in FSDP2 and using meta-device init."""
+def test_sanity_ddp_thd_token_packing(tmp_path, monkeypatch, recipe_path):
+    if torch.cuda.get_device_capability() == (12, 0):
+        # TODO(BIONEMO-2840): On sm120, we need to set NVTE_FUSED_ATTN to 0 since TE will choose fused attn by default,
+        # but it's missing this THD implementation.
+        monkeypatch.setenv("NVTE_FUSED_ATTN", "0")
 
-    # Run the training script with Hydra configuration overrides
+    # For DDP, we only check that the script can run successfully with THD, not convergence.
     with initialize_config_dir(config_dir=str(recipe_path / "hydra_config"), version_base="1.2"):
         sanity_config = compose(
             config_name="L0_sanity",
             overrides=[
                 f"+wandb_init_args.dir={tmp_path}",
                 f"checkpoint.ckpt_dir={tmp_path}",
-                "model_tag=facebook/esm2_t6_8M_UR50D",
-                "use_meta_device=true",
-                "checkpoint.resume_from_checkpoint=false",
+                "use_sequence_packing=true",
+                "num_train_steps=4",
             ],
         )
 
-    final_loss = main_fsdp2(sanity_config)
-    assert final_loss < 3.0, f"Final loss {final_loss} is too high"
+    main_ddp(sanity_config)
+
+
+def test_sanity_mfsdp_thd_token_packing(tmp_path, monkeypatch, recipe_path):
+    if torch.cuda.get_device_capability() == (12, 0):
+        # TODO(BIONEMO-2840): On sm120, we need to set NVTE_FUSED_ATTN to 0 since TE will choose fused attn by default,
+        # but it's missing this THD implementation.
+        monkeypatch.setenv("NVTE_FUSED_ATTN", "0")
+
+    with initialize_config_dir(config_dir=str(recipe_path / "hydra_config"), version_base="1.2"):
+        sanity_config = compose(
+            config_name="L0_sanity",
+            overrides=[
+                f"+wandb_init_args.dir={tmp_path}",
+                f"checkpoint.ckpt_dir={tmp_path}",
+                "use_sequence_packing=true",
+                "num_train_steps=4",
+            ],
+        )
+
+    main_mfsdp(sanity_config)
+
+
+def test_sanity_fsdp2_thd_token_packing(tmp_path, monkeypatch, recipe_path):
+    if torch.cuda.get_device_capability() == (12, 0):
+        # TODO(BIONEMO-2840): On sm120, we need to set NVTE_FUSED_ATTN to 0 since TE will choose fused attn by default,
+        # but it's missing this THD implementation.
+        monkeypatch.setenv("NVTE_FUSED_ATTN", "0")
+
+    with initialize_config_dir(config_dir=str(recipe_path / "hydra_config"), version_base="1.2"):
+        sanity_config = compose(
+            config_name="L0_sanity",
+            overrides=[
+                f"+wandb_init_args.dir={tmp_path}",
+                f"checkpoint.ckpt_dir={tmp_path}",
+                "use_sequence_packing=true",
+                "num_train_steps=4",
+            ],
+        )
+
+    main_fsdp2(sanity_config)
+
+
+def test_sanity_ddp_thd_token_packing_huggingface_model(tmp_path, recipe_path):
+    with initialize_config_dir(config_dir=str(recipe_path / "hydra_config"), version_base="1.2"):
+        sanity_config = compose(
+            config_name="L0_sanity",
+            overrides=[
+                f"+wandb_init_args.dir={tmp_path}",
+                f"checkpoint.ckpt_dir={tmp_path}",
+                "use_sequence_packing=true",
+                "model_tag=facebook/esm2_t6_8M_UR50D",
+                "num_train_steps=4",
+                "use_torch_compile=false",
+            ],
+        )
+
+    main_ddp(sanity_config)

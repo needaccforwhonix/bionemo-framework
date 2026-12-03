@@ -17,6 +17,7 @@
 # limitations under the License.
 
 import argparse
+import os
 from pathlib import Path
 from typing import List, Optional
 
@@ -51,7 +52,8 @@ from bionemo.evo2.data.sharded_eden_dataloader import ShardedEdenDataModule
 from bionemo.evo2.models.llama import LLAMA_MODEL_OPTIONS
 from bionemo.evo2.models.mamba import MAMBA_MODEL_OPTIONS, MambaModel, mamba_no_weight_decay_cond_with_embeddings
 from bionemo.evo2.models.peft import Evo2LoRA
-from bionemo.evo2.utils.callbacks import GarbageCollectAtInferenceTime
+from bionemo.evo2.run.utils import infer_model_type, patch_eden_tokenizer
+from bionemo.evo2.utils.callbacks import GarbageCollectAtInferenceTime, _FirstBatchCudaSync
 from bionemo.evo2.utils.config import hyena_no_weight_decay_cond_with_embeddings
 from bionemo.evo2.utils.logging.callbacks import TEVCallback
 from bionemo.llm.utils.datamodule_utils import infer_global_batch_size
@@ -59,6 +61,11 @@ from bionemo.llm.utils.logger_utils import WandbConfig, setup_nemo_lightning_log
 
 
 torch._dynamo.config.suppress_errors = True
+
+# Force first batch to run with CUDA_LAUNCH_BLOCKING enabled to avoid CUDA asynchronous initialization
+# race condition in TE LayerNormLinear. This is unset after the first batch.
+# See https://github.com/NVIDIA/bionemo-framework/issues/1301 for more details.
+os.environ.setdefault("CUDA_LAUNCH_BLOCKING", "1")
 
 
 def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
@@ -267,7 +274,7 @@ def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--constant-steps",
         type=int,
-        help="Number of steps to keep the learning rate constant before annealing. This controls the "
+        help="Number of steps to keep the learning rate constant at minimum after annealing. This controls the "
         "shape of the learning rate curve.",
         default=80000,
     )
@@ -667,17 +674,6 @@ def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
     return parser.parse_args(args=args)
 
 
-def patch_eden_tokenizer(tokenizer):
-    """Patch the Eden tokenizer to work with the Evo2 tokenizer."""
-    bos_id, eos_id, sep_id, pad_id = 1, 2, 3, 0
-
-    # Patch the private attrs so tokenizer.bos_id/.eos_id/.pad_id work
-    tokenizer._bos_id = bos_id
-    tokenizer._eos_id = eos_id
-    tokenizer._sep_id = sep_id
-    tokenizer._pad_id = pad_id
-
-
 def train(args: argparse.Namespace) -> nl.Trainer:
     """Main function to run Evo2 training."""
     tokenizer = get_nmt_tokenizer(
@@ -809,14 +805,8 @@ def train(args: argparse.Namespace) -> nl.Trainer:
         config_modifiers_init["hybrid_override_pattern"] = args.hybrid_override_pattern
     if args.num_layers:
         config_modifiers_init["num_layers"] = args.num_layers
-    if args.model_size in HYENA_MODEL_OPTIONS:
-        model_type = "hyena"
-    elif args.model_size in MAMBA_MODEL_OPTIONS:
-        model_type = "mamba"
-    elif args.model_size in LLAMA_MODEL_OPTIONS:
-        model_type = "llama"
-    else:
-        raise ValueError(f"Invalid model size: {args.model_size}")
+
+    model_type = infer_model_type(args.model_size)
 
     # Create model based on selected model type
     if model_type == "hyena":
@@ -862,6 +852,8 @@ def train(args: argparse.Namespace) -> nl.Trainer:
         TimingCallback(),
         TEVCallback(),
     ]
+
+    callbacks.append(_FirstBatchCudaSync())
 
     if args.garbage_collect_at_inference:
         callbacks.append(GarbageCollectAtInferenceTime())
@@ -1059,6 +1051,7 @@ def train(args: argparse.Namespace) -> nl.Trainer:
         ckpt_async_save=args.ckpt_async_save,
         save_ckpt_format=args.ckpt_format,
         ckpt_load_strictness="log_all",  # or rebasing to https://github.com/NVIDIA/NeMo/pull/11988/files#diff-7667eae242a8ef776bff78cd08e79bc81df4896a450f0a781f6ed317a3dfb7ffR139
+        fp8_recipe=None,
     )
     trainer = nl.Trainer(
         devices=args.devices,
@@ -1089,15 +1082,6 @@ def train(args: argparse.Namespace) -> nl.Trainer:
         enable_checkpointing=args.create_checkpoint_callback,
     )
 
-    # Logger setup
-    nemo_logger.setup(
-        trainer,
-        resume_if_exists=True,
-    )
-
-    if auto_resume is not None:
-        auto_resume.setup(trainer, model)
-
     # Optimizer and scheduler setup
     opt_config = OptimizerConfig(
         optimizer="adam",
@@ -1112,6 +1096,7 @@ def train(args: argparse.Namespace) -> nl.Trainer:
         use_precision_aware_optimizer=args.use_precision_aware_optimizer,
         main_grads_dtype=torch.bfloat16 if args.bf16_main_grads else torch.float32,
         bf16=True,
+        fp8_recipe=None,
     )
 
     sched = CosineAnnealingScheduler(
@@ -1124,9 +1109,8 @@ def train(args: argparse.Namespace) -> nl.Trainer:
     opt = MegatronOptimizerModule(
         opt_config, sched, no_weight_decay_cond=getattr(model_config, "hyena_no_weight_decay_cond_fn", None)
     )
-    opt.connect(model)
-    # Start training
-    trainer.fit(model, data_module)
+    llm.train(model, data_module, trainer, log=nemo_logger, resume=auto_resume, optim=opt, tokenizer="data")
+
     return trainer
 
 

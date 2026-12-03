@@ -38,10 +38,12 @@ requires_multi_gpu = pytest.mark.skipif(
     "strategy", ["ddp", "fsdp2", pytest.param("mfsdp", marks=pytest.mark.xfail(reason="BIONEMO-2999"))]
 )
 @requires_fp8
-def test_single_process_attaches_correct_fp8_recipe(strategy):
+def test_single_process_attaches_correct_fp8_recipe(strategy, unused_tcp_port):
     cmd = [
         "torchrun",
         "--nproc_per_node=1",
+        "--rdzv-backend=c10d",
+        f"--rdzv-endpoint=localhost:{unused_tcp_port}",
         os.path.relpath(__file__),
         "--strategy",
         strategy,
@@ -66,10 +68,12 @@ def test_single_process_attaches_correct_fp8_recipe(strategy):
 )
 @requires_fp8
 @requires_multi_gpu
-def test_multi_process_fp8_recipes_are_synced(strategy):
+def test_multi_process_fp8_recipes_are_synced(strategy, unused_tcp_port):
     cmd = [
         "torchrun",
         "--nproc_per_node=2",
+        "--rdzv-backend=c10d",
+        f"--rdzv-endpoint=localhost:{unused_tcp_port}",
         os.path.relpath(__file__),
         "--strategy",
         strategy,
@@ -93,7 +97,12 @@ if __name__ == "__main__":
     import argparse
     import enum
     import os
+    import sys
     from dataclasses import dataclass, field
+    from pathlib import Path
+
+    # Ensure the model directory is on sys.path for bare module imports.
+    sys.path.insert(0, Path(__file__).resolve().parent.parent.as_posix())
 
     import torch.distributed as dist
     import transformer_engine.pytorch
@@ -103,7 +112,21 @@ if __name__ == "__main__":
     from torch.optim import AdamW
     from transformer_engine.pytorch.fp8 import DelayedScaling, Format
 
-    from esm.modeling_esm_te import NVEsmConfig, NVEsmForMaskedLM
+    from modeling_esm_te import NVEsmConfig, NVEsmForMaskedLM
+
+    def recursive_assert(a, b, path=""):
+        if isinstance(a, dict) and isinstance(b, dict):
+            assert a.keys() == b.keys(), f"Dictionary keys mismatch: {a.keys()} != {b.keys()} at {path}"
+            for k in a:
+                recursive_assert(a[k], b[k], path=f"{path}.{k}")
+        elif isinstance(a, list) and isinstance(b, list):
+            assert len(a) == len(b), f"List lengths mismatch: {len(a)} != {len(b)} at {path}"
+            for i in range(len(a)):
+                recursive_assert(a[i], b[i], path=f"{path}.{i}")
+        elif isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor):
+            torch.testing.assert_close(a, b, msg=f"Tensor mismatch at {path}")
+        else:
+            assert a == b, f"Value mismatch at {path}: {a} != {b}"
 
     class Strategy(enum.StrEnum):
         DDP = "ddp"
@@ -138,7 +161,7 @@ if __name__ == "__main__":
     )
     device = f"cuda:{dist_config.local_rank}"
 
-    config = NVEsmConfig.from_pretrained("nvidia/esm2_t6_8M_UR50D", dtype=torch.bfloat16)
+    config = NVEsmConfig.from_pretrained("facebook/esm2_t6_8M_UR50D", dtype=torch.bfloat16, revision="c731040f")
     model = NVEsmForMaskedLM(config)
 
     if args.strategy is Strategy.FSDP2:
@@ -188,16 +211,22 @@ if __name__ == "__main__":
         input_data = {k: v.to(torch.cuda.current_device()) for k, v in input_data.items()}
 
         with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16):
-            with transformer_engine.pytorch.fp8_autocast(enabled=True, fp8_recipe=fp8_recipe):
+            with transformer_engine.pytorch.autocast(enabled=True, recipe=fp8_recipe):
                 outputs = model(**input_data)
 
         outputs.loss.backward()
 
-    fp8_extra_states = {key: val for key, val in model.state_dict().items() if key.endswith("_extra_state")}
+    # Access FP8 extra states directly from modules instead of state_dict()
+    # since state_dict() now filters them out for HuggingFace compatibility
+    fp8_extra_states = {}
+    for name, module in model.named_modules():
+        if hasattr(module, "_extra_state") and callable(module._extra_state):
+            extra_state = module._extra_state()
+            if extra_state is not None and len(extra_state) > 0:
+                fp8_extra_states[f"{name}._extra_state"] = extra_state
 
-    # For some reason, this one doesn't get an fp8 recipe? It's the only te.LayerNorm.
-    key = filter(lambda x: x.endswith("encoder.emb_layer_norm_after._extra_state"), fp8_extra_states.keys())
-    fp8_extra_states.pop(next(key))
+    # lm_head.dense and lm_head.decoder are BF16, not FP8, so exclude them from FP8 checks
+    fp8_extra_states = {key: val for key, val in fp8_extra_states.items() if "lm_head." not in key}
 
     # 2 ranks, test to ensure that both ranks have the same FP8 extra states
     if torch.distributed.get_world_size() == 2:
@@ -213,10 +242,7 @@ if __name__ == "__main__":
                 assert len(state_2) > 0, f"No FP8 extra states for {key}, rank 1"
                 dict_1 = pickle.loads(state_1.detach().numpy(force=True).tobytes())
                 dict_2 = pickle.loads(state_2.detach().numpy(force=True).tobytes())
-                recipe_1 = dict_1.pop("recipe")
-                recipe_2 = dict_2.pop("recipe")
-                torch.testing.assert_close(dict_1, dict_2)
-                assert recipe_1 == recipe_2
+                recursive_assert(dict_1, dict_2)
 
     # One rank, test to ensure the correct FP8 extra states are saved
     if torch.distributed.get_world_size() == 1:

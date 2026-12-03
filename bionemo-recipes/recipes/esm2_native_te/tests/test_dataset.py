@@ -16,12 +16,21 @@
 import logging
 import os
 import shutil
+import subprocess
 from dataclasses import dataclass
 
+import pytest
 import torch
+from torch.distributed.device_mesh import init_device_mesh
 
 from checkpoint import load_dataloader, save_dataloader
-from dataset import create_dataloader
+from dataset import DistributedConfig, create_bshd_dataloader, create_cp_dataloader, create_thd_dataloader
+
+
+requires_multi_gpu = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.device_count() < 2,
+    reason="Test requires at least 2 GPUs",
+)
 
 
 @dataclass
@@ -51,13 +60,14 @@ def test_load_dataset_state_from_latest_checkpoint(tmp_path):
         world_size=1,
     )
 
-    reference_dataloader, _ = create_dataloader(
+    reference_dataloader, _ = create_bshd_dataloader(
         distributed_config=dist_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
         micro_batch_size=4,
         num_workers=1,
         mlm_probability=0,
+        use_stateful_dataloader=True,
     )
 
     for i, _ in enumerate(reference_dataloader):
@@ -72,13 +82,14 @@ def test_load_dataset_state_from_latest_checkpoint(tmp_path):
         if i == 9:
             break
 
-    new_dataloader, _ = create_dataloader(
+    new_dataloader, _ = create_bshd_dataloader(
         distributed_config=dist_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
         micro_batch_size=4,
         num_workers=1,
         mlm_probability=0,
+        use_stateful_dataloader=True,
     )
 
     new_dataloader = load_dataloader(
@@ -114,22 +125,24 @@ def test_map_style_stateful_dataloader_resumption_multi_process(tmp_path):
 
     # Based on local rank.
     # Create dataloader for process 0
-    rank0_dataloader, _ = create_dataloader(
+    rank0_dataloader, _ = create_bshd_dataloader(
         distributed_config=rank0_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
         micro_batch_size=4,
         num_workers=1,
         mlm_probability=0,
+        use_stateful_dataloader=True,
     )
 
-    rank1_dataloader, _ = create_dataloader(
+    rank1_dataloader, _ = create_bshd_dataloader(
         distributed_config=rank1_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
         micro_batch_size=4,
         num_workers=1,
         mlm_probability=0,
+        use_stateful_dataloader=True,
     )
 
     dataloader_path_step_4 = dataloader_path / "step_4"
@@ -165,13 +178,14 @@ def test_map_style_stateful_dataloader_resumption_multi_process(tmp_path):
             break
 
     # Load rank0 dataloader state at step 5
-    rank0_dataloader_info_reloaded, _ = create_dataloader(
+    rank0_dataloader_info_reloaded, _ = create_bshd_dataloader(
         distributed_config=rank0_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
         micro_batch_size=4,
         num_workers=1,
         mlm_probability=0,
+        use_stateful_dataloader=True,
     )
 
     rank0_dataloader_reloaded = load_dataloader(
@@ -181,13 +195,14 @@ def test_map_style_stateful_dataloader_resumption_multi_process(tmp_path):
     )
 
     # Load rank1 dataloader state at step 4
-    rank1_dataloader_info_reloaded, _ = create_dataloader(
+    rank1_dataloader_info_reloaded, _ = create_bshd_dataloader(
         distributed_config=rank1_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
         micro_batch_size=4,
         num_workers=1,
         mlm_probability=0,
+        use_stateful_dataloader=True,
     )
 
     rank1_dataloader_reloaded = load_dataloader(
@@ -245,22 +260,22 @@ def test_iterable_stateful_dataloader_resumption_multi_process(tmp_path):
 
     # Based on local rank.
     # Create dataloader for process 0
-    rank0_dataloader_info, _ = create_dataloader(
+    rank0_dataloader_info, _ = create_thd_dataloader(
         distributed_config=rank0_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
         micro_batch_size=4,
-        num_workers=1,
         mlm_probability=0,
+        use_stateful_dataloader=True,
     )
 
-    rank1_dataloader_info, _ = create_dataloader(
+    rank1_dataloader_info, _ = create_thd_dataloader(
         distributed_config=rank1_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
         micro_batch_size=4,
-        num_workers=1,
         mlm_probability=0,
+        use_stateful_dataloader=True,
     )
     dataloader_path_step_4 = dataloader_path / "step_4"
     dataloader_path_step_5 = dataloader_path / "step_5"
@@ -295,13 +310,13 @@ def test_iterable_stateful_dataloader_resumption_multi_process(tmp_path):
             break
 
     # Load rank0 dataloader state at step 5
-    rank0_dataloader_reloaded, _ = create_dataloader(
+    rank0_dataloader_reloaded, _ = create_thd_dataloader(
         distributed_config=rank0_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
         micro_batch_size=4,
-        num_workers=1,
         mlm_probability=0,
+        use_stateful_dataloader=True,
     )
 
     rank0_dataloader_reloaded = load_dataloader(
@@ -311,13 +326,13 @@ def test_iterable_stateful_dataloader_resumption_multi_process(tmp_path):
     )
 
     # Load rank1 dataloader state at step 4
-    rank1_dataloader_reloaded, _ = create_dataloader(
+    rank1_dataloader_reloaded, _ = create_thd_dataloader(
         distributed_config=rank1_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
         micro_batch_size=4,
-        num_workers=1,
         mlm_probability=0,
+        use_stateful_dataloader=True,
     )
 
     rank1_dataloader_reloaded = load_dataloader(
@@ -370,13 +385,14 @@ def test_stateful_dataloader_works_save_dataloader_and_load_dataloader_single_pr
     )
 
     # First, collect reference batches from a fresh dataloader
-    reference_dataloader_info, _ = create_dataloader(
+    reference_dataloader_info, _ = create_bshd_dataloader(
         distributed_config=dist_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
         micro_batch_size=4,
         num_workers=1,
         mlm_probability=0,
+        use_stateful_dataloader=True,
     )
 
     # Collect 10 batches in total. Save the state of the sixth batch at iteration 5.
@@ -394,13 +410,14 @@ def test_stateful_dataloader_works_save_dataloader_and_load_dataloader_single_pr
             break
 
     # Now test checkpoint/restore
-    new_dataloader_info, _ = create_dataloader(
+    new_dataloader_info, _ = create_bshd_dataloader(
         distributed_config=dist_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
         micro_batch_size=4,
         num_workers=1,
         mlm_probability=0,
+        use_stateful_dataloader=True,
     )
 
     new_dataloader = load_dataloader(
@@ -448,13 +465,14 @@ def test_stateful_dataloader():
     )
 
     # First, collect reference batches from a fresh dataloader
-    reference_dataloader_info, _ = create_dataloader(
+    reference_dataloader_info, _ = create_bshd_dataloader(
         distributed_config=dist_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
         micro_batch_size=4,
         num_workers=1,
         mlm_probability=0,
+        use_stateful_dataloader=True,
     )
 
     # Collect 10 batches in total. Save the state of the sixth batch at iteration 5.
@@ -468,13 +486,14 @@ def test_stateful_dataloader():
             break
 
     # Now test checkpoint/restore
-    new_dataloader_info, _ = create_dataloader(
+    new_dataloader_info, _ = create_bshd_dataloader(
         distributed_config=dist_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
         micro_batch_size=4,
         num_workers=1,
         mlm_probability=0,
+        use_stateful_dataloader=True,
     )
 
     new_dataloader = new_dataloader_info
@@ -516,13 +535,14 @@ def test_stateful_dataloader_with_multiple_workers(tmp_path):
     )
 
     # First, collect reference batches from a fresh dataloader
-    reference_dataloader, _ = create_dataloader(
+    reference_dataloader, _ = create_bshd_dataloader(
         distributed_config=dist_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
         micro_batch_size=4,
         num_workers=2,
         mlm_probability=0,
+        use_stateful_dataloader=True,
     )
 
     # Collect 10 batches in total. Save the state of the sixth batch at iteration 5.
@@ -542,13 +562,14 @@ def test_stateful_dataloader_with_multiple_workers(tmp_path):
             break
 
     # Now test checkpoint/restore
-    new_dataloader, _ = create_dataloader(
+    new_dataloader, _ = create_bshd_dataloader(
         distributed_config=dist_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
         micro_batch_size=4,
         num_workers=2,
         mlm_probability=0,
+        use_stateful_dataloader=True,
     )
 
     load_dataloader(
@@ -588,7 +609,7 @@ def test_iterable_dataloader_yields_different_values_per_rank():
         world_size=2,
     )
 
-    rank1_dataloader, _ = create_dataloader(
+    rank1_dataloader, _ = create_bshd_dataloader(
         distributed_config=rank1_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
@@ -596,12 +617,13 @@ def test_iterable_dataloader_yields_different_values_per_rank():
         num_workers=1,
     )
 
-    rank1_duplicate_dataloader, _ = create_dataloader(
+    rank1_duplicate_dataloader, _ = create_bshd_dataloader(
         distributed_config=rank1_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
         micro_batch_size=4,
         num_workers=1,
+        use_stateful_dataloader=True,
     )
 
     rank2_config = MockDistributedConfig(
@@ -610,12 +632,13 @@ def test_iterable_dataloader_yields_different_values_per_rank():
         world_size=2,
     )
 
-    rank2_dataloader, _ = create_dataloader(
+    rank2_dataloader, _ = create_bshd_dataloader(
         distributed_config=rank2_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
         micro_batch_size=4,
         num_workers=1,
+        use_stateful_dataloader=True,
     )
 
     rank1_batch = next(iter(rank1_dataloader))
@@ -645,7 +668,7 @@ def test_map_dataset_dataloader_yields_different_values_per_rank():
         world_size=2,
     )
 
-    rank1_dataloader, _ = create_dataloader(
+    rank1_dataloader, _ = create_bshd_dataloader(
         distributed_config=rank1_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
@@ -653,7 +676,7 @@ def test_map_dataset_dataloader_yields_different_values_per_rank():
         num_workers=1,
     )
 
-    rank1_duplicate_dataloader, _ = create_dataloader(
+    rank1_duplicate_dataloader, _ = create_bshd_dataloader(
         distributed_config=rank1_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
@@ -667,7 +690,7 @@ def test_map_dataset_dataloader_yields_different_values_per_rank():
         world_size=2,
     )
 
-    rank2_dataloader, _ = create_dataloader(
+    rank2_dataloader, _ = create_bshd_dataloader(
         distributed_config=rank2_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
@@ -701,7 +724,7 @@ def test_lazy_tokenization_returns_batch():
         world_size=2,
     )
 
-    dataloader, _ = create_dataloader(
+    dataloader, _ = create_bshd_dataloader(
         distributed_config=config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
@@ -732,13 +755,14 @@ def test_stateful_dataloader_load_fails_if_num_workers_mismatch(tmp_path, caplog
         world_size=1,
     )
 
-    reference_dataloader, _ = create_dataloader(
+    reference_dataloader, _ = create_bshd_dataloader(
         distributed_config=rank0_dist_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
         micro_batch_size=4,
         num_workers=1,
         mlm_probability=0,
+        use_stateful_dataloader=True,
     )
 
     save_dataloader(
@@ -749,13 +773,14 @@ def test_stateful_dataloader_load_fails_if_num_workers_mismatch(tmp_path, caplog
 
     del reference_dataloader
 
-    reference_dataloader, _ = create_dataloader(
+    reference_dataloader, _ = create_bshd_dataloader(
         distributed_config=rank0_dist_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
         micro_batch_size=4,
         num_workers=2,
         mlm_probability=0,
+        use_stateful_dataloader=True,
     )
 
     with caplog.at_level(logging.WARNING):
@@ -789,13 +814,14 @@ def test_stateful_dataloader_load_fails_if_num_ranks_mismatch(tmp_path, caplog):
         world_size=1,
     )
 
-    reference_dataloader, _ = create_dataloader(
+    reference_dataloader, _ = create_bshd_dataloader(
         distributed_config=rank0_dist_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
         micro_batch_size=4,
         num_workers=1,
         mlm_probability=0,
+        use_stateful_dataloader=True,
     )
 
     save_dataloader(
@@ -813,13 +839,14 @@ def test_stateful_dataloader_load_fails_if_num_ranks_mismatch(tmp_path, caplog):
         world_size=2,
     )
 
-    reference_dataloader, _ = create_dataloader(
+    reference_dataloader, _ = create_bshd_dataloader(
         distributed_config=rank2_dist_config,
         tokenizer_name=tokenizer_name,
         load_dataset_kwargs=load_dataset_kwargs,
         micro_batch_size=4,
         num_workers=1,
         mlm_probability=0,
+        use_stateful_dataloader=True,
     )
 
     with caplog.at_level(logging.WARNING):
@@ -833,3 +860,107 @@ def test_stateful_dataloader_load_fails_if_num_ranks_mismatch(tmp_path, caplog):
         "Dataloader num_workers mismatch: 1 != 1 or num_ranks mismatch: 2 != 1, starting dataloader from scratch."
         in caplog.text
     )
+
+
+def test_token_packing_dataloader():
+    """Test that the token packing dataloader works."""
+
+    tokenizer_name = "facebook/esm2_t6_8M_UR50D"
+    load_dataset_kwargs = {
+        "path": "parquet",
+        "split": "train",
+        "data_files": "train.parquet",
+        "streaming": True,
+    }
+
+    dist_config = MockDistributedConfig(
+        rank=0,
+        local_rank=0,
+        world_size=1,
+    )
+
+    dataloader, _ = create_thd_dataloader(
+        distributed_config=dist_config,
+        tokenizer_name=tokenizer_name,
+        load_dataset_kwargs=load_dataset_kwargs,
+        token_micro_batch_size=8 * 1024,
+    )
+
+    batch = next(iter(dataloader))
+    assert batch["input_ids"].shape[1] == 8 * 1024
+    assert batch["labels"].shape[1] == 8 * 1024
+
+
+@requires_multi_gpu
+def test_cp_dataloader(recipe_path):
+    import os
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(recipe_path)
+
+    cmd = [
+        "torchrun",
+        "--nproc_per_node=2",
+        "tests/test_dataset.py",
+    ]
+
+    result = subprocess.run(
+        cmd,
+        check=False,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=240,
+        cwd=str(recipe_path),
+        env=env,
+    )
+    if result.returncode != 0:
+        print(f"STDOUT:\n{result.stdout}")
+        print(f"STDERR:\n{result.stderr}")
+        pytest.fail(f"Command failed with exit code {result.returncode}")
+
+
+if __name__ == "__main__":
+    dist_config = DistributedConfig()
+    device = torch.device(f"cuda:{dist_config.local_rank}")
+    torch.distributed.init_process_group(backend="nccl", device_id=device)
+    torch.cuda.set_device(dist_config.local_rank)
+    device_mesh = init_device_mesh("cuda", mesh_shape=(1, 2), mesh_dim_names=("dp", "cp"))
+
+    dataloader, _ = create_cp_dataloader(
+        distributed_config=dist_config,
+        cp_mesh=device_mesh["cp"],
+        tokenizer_name="facebook/esm2_t6_8M_UR50D",
+        load_dataset_kwargs={
+            "path": "parquet",
+            "split": "train",
+            "data_files": "train.parquet",
+            "streaming": True,
+        },
+        token_micro_batch_size=8 * 1024,
+        num_workers=1,
+    )
+
+    batch = next(iter(dataloader))
+    # With CP size 2, each sequence is split into 2 * cp_world_size = 4 slices.
+    # Each rank gets 2 slices (beginning and end), so each rank gets approximately
+    # (8 * 1024) / 2 = 4096 tokens per rank
+    # Note: Sequences are padded to be divisible by pad_sequences_to_be_divisible_by
+    # (which defaults to cp_mesh.size() * 2 = 4 if not provided)
+    # The actual token count per rank can vary due to:
+    # 1. Sequence packing (variable-length sequences packed up to token_micro_batch_size)
+    # 2. Per-sequence padding to be divisible by pad_sequences_to_be_divisible_by
+    # 3. CP splitting logic that takes slices from beginning and end
+    expected_tokens_per_rank = (8 * 1024) // device_mesh["cp"].size()
+    actual_shape = batch["input_ids"].shape[1]
+    # Allow for variance due to sequence packing, padding, and CP splitting
+    # The actual shape should be close to expected_tokens_per_rank but can vary
+    # Allow up to 100 tokens of variance (both above and below) to account for
+    # sequence packing and padding effects
+    assert actual_shape >= expected_tokens_per_rank - 100, (
+        f"Expected at least {expected_tokens_per_rank - 100} tokens, got {actual_shape}"
+    )
+    assert actual_shape <= expected_tokens_per_rank + 100, (
+        f"Expected at most {expected_tokens_per_rank + 100} tokens, got {actual_shape}"
+    )
+    assert batch["labels"].shape[1] == actual_shape

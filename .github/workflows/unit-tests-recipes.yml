@@ -66,35 +66,35 @@ jobs:
           # Get all recipe and model directories
           ALL_DIRS=$(ls -d bionemo-recipes/models/*/ bionemo-recipes/recipes/*/ 2>/dev/null | jq -R -s -c 'split("\n")[:-1] | map(rtrimstr("/"))')
 
-          # Determine which directories to run: all for schedule, filtered for other events
-          if [[ "$EVENT_NAME" == "schedule" ]]; then
-            DIRS=$(echo "$ALL_DIRS")
-          else
-            # Check if "ciflow:all-recipes" label is present
-            HAS_INCLUDE_ALL_LABEL=false
-            if [[ "$PR_INFO" != "null" && "$PR_INFO" != "" ]]; then
-              if echo "$PR_INFO" | jq -e '.labels[]? | select(.name == "ciflow:all-recipes")' > /dev/null 2>&1; then
-                HAS_INCLUDE_ALL_LABEL=true
-                echo "Found 'ciflow:all-recipes' label - running all directories"
-              fi
-            fi
+          # Helper to check for a PR label
+          has_label() {
+            [[ "$PR_INFO" != "null" && "$PR_INFO" != "" ]] && \
+              echo "$PR_INFO" | jq -e ".labels[]? | select(.name == \"$1\")" > /dev/null 2>&1
+          }
 
-            if [[ "$HAS_INCLUDE_ALL_LABEL" == "true" ]]; then
-              DIRS=$(echo "$ALL_DIRS")
-            else
-              # Filter directories to only those that have changed files
-              DIRS=$(echo "$ALL_DIRS" | jq -c --argjson changed "$CHANGED_FILES" '
-                map(select(. as $dir | $changed | index($dir) != null))
-              ')
-            fi
+          # Determine which directories to run
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
+            echo "Scheduled run - running all directories"
+            DIRS="$ALL_DIRS"
+          elif has_label "ciflow:skip"; then
+            echo "Found 'ciflow:skip' label - skipping all recipe tests"
+            DIRS="[]"
+          elif has_label "ciflow:all-recipes"; then
+            echo "Found 'ciflow:all-recipes' label - running all directories"
+            DIRS="$ALL_DIRS"
+          else
+            # Filter directories to only those that have changed files
+            DIRS=$(echo "$ALL_DIRS" | jq -c --argjson changed "$CHANGED_FILES" '
+              map(select(. as $dir | $changed | index($dir) != null))
+            ')
           fi
 
           # Assign Docker images to the selected directories
           # Currently, AMPLIFY is the only folder that needs a custom base image, since we have to support both TE and
           # xformers-based models for golden value testing. The rest of the models use the default pytorch image.
 
-          # This uses a squashed version of the pytorch:25.08-py3 image, generated with `docker-squash
-          # nvcr.io/nvidia/pytorch:25.08-py3 -t svcbionemo023/bionemo-framework:pytorch25.08-py3-squashed --output
+          # This uses a squashed version of the pytorch:26.02-py3 image, generated with `docker-squash
+          # nvcr.io/nvidia/pytorch:26.02-py3 -t svcbionemo023/bionemo-framework:pytorch26.02-py3-squashed --output
           # type=registry,compression=zstd,force-compression=true,oci-mediatypes=true,compression-level=15` and pushed
           # to the dockerhub registry. Our github actions are able to cache image pulls from dockerhub but not nvcr, so
           # hopefully this cuts down slightly on CI time at the expense of having a slightly in-directed image location.
@@ -107,8 +107,8 @@ jobs:
                 if . == "bionemo-recipes/models/amplify" then
                   "svcbionemo023/bionemo-framework:amplify-model-devcontainer-082025"
                 else
-                  # "nvcr.io/nvidia/pytorch:25.08-py3"
-                  "svcbionemo023/bionemo-framework:pytorch25.08-py3-squashed-zstd"
+                  # "nvcr.io/nvidia/pytorch:26.02-py3"
+                  "svcbionemo023/bionemo-framework:pytorch26.02-py3-squashed"
                 end
               )
             })
@@ -135,6 +135,10 @@ jobs:
     container:
       image: ${{ matrix.recipe.image }}
       options: --shm-size=16G
+      env:
+        CI: true
+        HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        HF_HOME: /cache/huggingface
     strategy:
       matrix:
         recipe: ${{ fromJson(needs.changed-dirs.outputs.dirs) }}
@@ -152,10 +156,21 @@ jobs:
           sparse-checkout: "${{ matrix.recipe.dir }}"
           sparse-checkout-cone-mode: false
 
+      - name: Cache Hugging Face models
+        uses: actions/cache@v4
+        with:
+          path: /cache/huggingface
+          key: ${{ runner.os }}-huggingface-${{ matrix.recipe.name }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-huggingface-${{ matrix.recipe.name }}-
+            ${{ runner.os }}-huggingface-
+
       - name: Install dependencies
         working-directory: ${{ matrix.recipe.dir }}
         run: |
-          if [ -f pyproject.toml ] || [ -f setup.py ]; then
+          if [ -f .ci_build.sh ]; then
+            bash .ci_build.sh
+          elif [ -f pyproject.toml ] || [ -f setup.py ]; then
             PIP_CONSTRAINT= pip install -e .
             echo "Installed ${{ matrix.recipe.dir }} as editable package"
           elif [ -f requirements.txt ]; then
@@ -168,7 +183,11 @@ jobs:
 
       - name: Run tests
         working-directory: ${{ matrix.recipe.dir }}
-        run: pytest -v .
+        run: |
+          if [ -f .ci_test_env.sh ]; then
+            source .ci_test_env.sh
+          fi
+          pytest -v .
 
   verify-recipe-tests:
     # This job checks the status of the unit-tests matrix and fails if any matrix job failed or was cancelled.
